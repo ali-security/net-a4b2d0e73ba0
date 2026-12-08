@@ -626,6 +626,16 @@ var tokenTests = []tokenTest{
 		`<p a=/>`,
 		`<p a="/">`,
 	},
+	{
+		"duplicate attributes",
+		`<p foo="bar" foo="baz">`,
+		`<p foo="bar">`,
+	},
+	{
+		"duplicate attributes, different case",
+		`<p FOO="bar" foo="baz">`,
+		`<p foo="bar">`,
+	},
 }
 
 func TestTokenizer(t *testing.T) {
@@ -933,3 +943,78 @@ func benchmarkTokenizer(b *testing.B, level int) {
 func BenchmarkRawLevelTokenizer(b *testing.B)  { benchmarkTokenizer(b, rawLevel) }
 func BenchmarkLowLevelTokenizer(b *testing.B)  { benchmarkTokenizer(b, lowLevel) }
 func BenchmarkHighLevelTokenizer(b *testing.B) { benchmarkTokenizer(b, highLevel) }
+
+func TestUnicodeAttributeCase(t *testing.T) {
+	// <div a="1" A="1"> is resolved to <div a="1"> because a and A are considered
+	// duplicate attribute names. Different unicode cases are not considered equal
+	// though, so <div ä="1" Ä="1"> is tokenized as <div ä="1" Ä="1">.
+	f := `<div ä="1" Ä="1">`
+	z := NewTokenizer(strings.NewReader(f))
+	if tt := z.Next(); tt != StartTagToken {
+		t.Fatalf("expected StartTagToken, got %s", tt)
+	}
+	tok := z.Token()
+	if len(tok.Attr) != 2 {
+		t.Fatalf("expected 2 attributes, got %d", len(tok.Attr))
+	}
+	if tok.Attr[0].Key != "ä" {
+		t.Errorf("expected attribute key to be 'ä', got %s", tok.Attr[0].Key)
+	}
+	if tok.Attr[1].Key != "Ä" {
+		t.Errorf("expected attribute key to be 'Ä', got %s", tok.Attr[1].Key)
+	}
+}
+
+func TestDuplicateAttributesIgnored(t *testing.T) {
+	// Only the first occurrence of an attribute name (compared ASCII
+	// case-insensitively) is kept, as browsers do. Later duplicates must not
+	// be visible through any API, or a sanitizer could check one value while
+	// the browser uses another.
+	const src = `<a href="https://example.com/" HREF="javascript:alert(1)" href='javascript:alert(2)' title=x>x</a>`
+	want := []Attribute{
+		{Key: "href", Val: "https://example.com/"},
+		{Key: "title", Val: "x"},
+	}
+
+	// Low-level API.
+	z := NewTokenizer(strings.NewReader(src))
+	if tt := z.Next(); tt != StartTagToken {
+		t.Fatalf("expected StartTagToken, got %s", tt)
+	}
+	var got []Attribute
+	_, more := z.TagName()
+	for more {
+		var key, val []byte
+		key, val, more = z.TagAttr()
+		got = append(got, Attribute{Key: string(key), Val: string(val)})
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("TagAttr: got %v, want %v", got, want)
+	}
+
+	// Attribute names seen in one tag must not affect the next tag.
+	z = NewTokenizer(strings.NewReader(`<p id=a><p ID=b id=c>`))
+	for _, wantID := range []string{"a", "b"} {
+		if tt := z.Next(); tt != StartTagToken {
+			t.Fatalf("expected StartTagToken, got %s", tt)
+		}
+		tok := z.Token()
+		if want := []Attribute{{Key: "id", Val: wantID}}; !reflect.DeepEqual(tok.Attr, want) {
+			t.Errorf("Token: got %v, want %v", tok.Attr, want)
+		}
+	}
+
+	// Parser.
+	doc, err := Parse(strings.NewReader(src))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := Render(&buf, doc); err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	const wantDoc = `<html><head></head><body><a href="https://example.com/" title="x">x</a></body></html>`
+	if got := buf.String(); got != wantDoc {
+		t.Errorf("Parse: got %q, want %q", got, wantDoc)
+	}
+}
